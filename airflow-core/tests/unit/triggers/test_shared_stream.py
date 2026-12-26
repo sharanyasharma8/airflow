@@ -3556,3 +3556,34 @@ async def test_ack_mode_backpressure_resumes_when_full_subscriber_unsubscribes()
         assert cls.outcomes[2:] == [AdvanceOutcome(acked=1, failed=0)] * 8
     finally:
         await manager.stop_all()
+
+
+
+@pytest.mark.asyncio
+async def test_ack_mode_backpressure_fails_stalled_queue_before_ack_timeout():
+    """A permanently full queue must not block broker polling until the ack timeout."""
+    events_with_payloads = [({"n": i}, f"p{i}") for i in range(3)]
+    cls = _make_ack_required_trigger_class(events_with_payloads)
+    stalled, live = cls(), cls()
+    key = stalled.shared_stream_key()
+    manager = SharedStreamManager(max_subscriber_queue=1, ack_timeout=60.0)
+
+    with mock.patch("airflow.triggers.shared_stream.DEFAULT_SUBSCRIBER_CAPACITY_TIMEOUT", 0.01):
+        try:
+            manager.subscribe(trigger_id=1, trigger=stalled, key=key)
+            live_stream = manager.subscribe(trigger_id=2, trigger=live, key=key)
+            group = manager._groups[key]
+
+            async with _consume_in_background(live.filter_shared_stream(live_stream)) as collector:
+                await collector.wait_for(len(events_with_payloads), timeout=2.0)
+                deadline = asyncio.get_event_loop().time() + 2.0
+                while len(cls.advanced) < len(events_with_payloads):
+                    assert asyncio.get_event_loop().time() < deadline, (
+                        "producer did not resume after force-failing the stalled subscriber"
+                    )
+                    await asyncio.sleep(0)
+
+            assert group._failed_subscribers == {1}
+            assert cls.advanced == [payload for _, payload in events_with_payloads]
+        finally:
+            await manager.stop_all()
