@@ -274,6 +274,10 @@ in the triggerer this is overridden from the
 ``[triggerer] shared_stream_subscriber_queue_size`` config option.
 """
 
+# Keep a blocked broker poll comfortably below common broker poll-interval limits.
+DEFAULT_SUBSCRIBER_CAPACITY_TIMEOUT = 10.0
+
+
 DEFAULT_ACK_TIMEOUT = 300.0
 """Default per-event ack timeout in seconds (5 minutes).
 
@@ -982,26 +986,48 @@ class _SharedStreamGroup:
         self._subscriber_capacity_changed.set()
 
     async def _wait_for_subscriber_capacity(self) -> None:
-        """Wait until every active ack-mode subscriber queue has room."""
+        """Apply bounded back-pressure, then fail subscribers that remain stalled."""
         while not self._terminated:
-            queue_is_full = any(
-                queue.full()
+            full_subscribers = [
+                (trigger_id, queue)
                 for trigger_id, queue in self._subscribers.items()
-                if trigger_id not in self._failed_subscribers
-            )
-            if not queue_is_full:
+                if trigger_id not in self._failed_subscribers and queue.full()
+            ]
+            if not full_subscribers:
                 return
+
             self._subscriber_capacity_changed.clear()
             # Recheck after clearing the event; no coroutine can interleave
             # between the clear and this check.
-            queue_is_full = any(
-                queue.full()
+            full_subscribers = [
+                (trigger_id, queue)
                 for trigger_id, queue in self._subscribers.items()
-                if trigger_id not in self._failed_subscribers
-            )
-            if not queue_is_full:
+                if trigger_id not in self._failed_subscribers and queue.full()
+            ]
+            if not full_subscribers:
                 continue
-            await self._subscriber_capacity_changed.wait()
+
+            try:
+                await asyncio.wait_for(
+                    self._subscriber_capacity_changed.wait(),
+                    timeout=DEFAULT_SUBSCRIBER_CAPACITY_TIMEOUT,
+                )
+            except TimeoutError:
+                # Do not let a permanently full subscriber stop broker polling
+                # until the much longer per-event ack timeout. This matters for
+                # brokers such as Kafka, whose consumer poll interval can expire
+                # while the shared poller is waiting here.
+                for trigger_id, queue in full_subscribers:
+                    if queue.full() and trigger_id not in self._failed_subscribers:
+                        self.log.warning(
+                            "Subscriber queue remained full; force-failing subscriber",
+                            key=self.key,
+                            trigger_id=trigger_id,
+                            queue_maxsize=queue.maxsize,
+                            capacity_timeout=DEFAULT_SUBSCRIBER_CAPACITY_TIMEOUT,
+                        )
+                        self._fail_overflowed_subscriber(trigger_id, queue)
+                        self._fail_subscriber_in_outstanding(trigger_id)
 
     async def _run_ack_timeout_loop(self) -> None:
         """
