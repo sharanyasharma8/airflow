@@ -125,15 +125,15 @@ polling starts.
 **``shared_stream_subscriber_queue_size`` in ack mode**: the bound is
 still "unprocessed raw events per subscriber". Before broadcasting the
 next event, the manager waits while any active subscriber queue is full.
-Consuming an event frees capacity and lets the producer continue, so a
-temporary backlog applies back-pressure instead of immediately failing
-the subscriber. The per-event ack timeout remains the backstop for a
-subscriber that stops making progress; once it is force-failed, the
-producer can continue for the remaining subscribers. Broker advances are
-still dispatched by a single pump task in per-lane order: while a lane's
-head event still has pending subscribers, every later event in that same
-lane waits — resolved events behind the head accumulate into the next
-batch.
+Consuming an event frees capacity and lets the producer continue. If a
+queue remains full for ``DEFAULT_SUBSCRIBER_CAPACITY_TIMEOUT`` seconds,
+that subscriber is force-failed so the broker poll does not remain blocked
+until the longer per-event ack timeout. The ack timeout continues to cover
+events whose trigger-event persistence confirmations do not arrive. Broker
+advances are still dispatched by a single pump task in per-lane order:
+while a lane's head event still has pending subscribers, every later event
+in that same lane waits — resolved events behind the head accumulate into
+the next batch.
 
 Triggers that do **not** override ``create_shared_stream_producer`` run the
 **fast path**: no event IDs and no resolution bookkeeping. Subscribers
